@@ -24,5 +24,10 @@
         "CalcioArchive"
       ]
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "17 */6 * * *"
+    ]
+  }
 }
