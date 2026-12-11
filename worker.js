@@ -516,7 +516,10 @@ async function refreshStriker(storage, key, season) {
   const name = 'striker:' + season;
   const state = await storage.get(name) || {games: [], rows: {}, checked: {}, next: 0};
   const now = Date.now();
-  if (state.next > now && !['unavailable','provider_request_failed'].includes(state.status)) return state;
+  // Retry the pre-fix failure once; persist the marker before any provider call.
+  const retryAfterFix = state.status === 'provider_redirect' && !state.redirectFixAttempted;
+  if (state.next > now && !retryAfterFix && !['unavailable','provider_request_failed'].includes(state.status)) return state;
+  if (retryAfterFix) state.redirectFixAttempted = true;
   state.next = now + 3600000;
   await storage.put(name, state);
   async function call(tool, args, cost) {
