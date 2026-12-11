@@ -516,7 +516,7 @@ async function refreshStriker(storage, key, season) {
   const name = 'striker:' + season;
   const state = await storage.get(name) || {games: [], rows: {}, checked: {}, next: 0};
   const now = Date.now();
-  if (state.next > now) return state;
+  if (state.next > now && state.status !== 'unavailable') return state;
   state.next = now + 3600000;
   await storage.put(name, state);
   async function call(tool, args, cost) {
@@ -526,8 +526,8 @@ async function refreshStriker(storage, key, season) {
     ledger.push({at: now, cost});
     await storage.put('striker:credits', ledger);
     const r = await fetch('https://mcp.strikerapi.com/v1/' + tool, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000),
-      headers: {'Content-Type': 'application/json', 'x-api-key': key},
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+      headers: {'Content-Type': 'application/json', 'x-api-key': key.trim()},
       body: JSON.stringify({...args, league: 'seriea'})
     });
     if (!r.ok) throw Error('HTTP_' + r.status);
@@ -560,7 +560,9 @@ async function refreshStriker(storage, key, season) {
     }
     state.status = 'ok';
   } catch (e) {
-    state.status = /^(budget|response|schema|HTTP_\d+)$/.test(e.message) ? e.message : 'unavailable';
+    state.status = /^(budget|response|schema|HTTP_\d+)$/.test(e.message) ? e.message :
+      ['AbortError','TimeoutError'].includes(e.name) ? 'provider_timeout' :
+      e.name === 'SyntaxError' ? 'provider_response_format' : 'provider_request_failed';
     state.next = now + 6 * 3600000;
   }
   await storage.put(name, state);
@@ -569,7 +571,7 @@ async function refreshStriker(storage, key, season) {
 
 function strikerArchive(env, season) {
   const stub = env.DATA_ARCHIVE.get(env.DATA_ARCHIVE.idFromName('striker-serie-a'));
-  return stub.fetch('https://archive.internal/internal/striker?season=' + season);
+  return stub.fetch(new Request('https://archive.internal/internal/striker?season=' + season));
 }
 
 function applyStriker(fixtures, rows) {
@@ -776,10 +778,13 @@ async function fdSerieA(env,ids=null){
   if(cf.length && env.STRIKER_API_KEY){
     xgSource='StrikerAPI';
     try {
-      const feed=await (await strikerArchive(env,season)).json();
+      const response=await strikerArchive(env,season);
+      if (!response.ok) throw Error('archive_http');
+      const feed=await response.json();
+      if (!Array.isArray(feed.rows)) throw Error('archive_schema');
       const joined=applyStriker(cf,feed.rows);
       matched=joined.count; xgAt=joined.newestRead; lastXgMatch=joined.last; xgStatus=feed.status;
-    } catch { xgStatus='unavailable'; }
+    } catch(e) { xgStatus=!env.DATA_ARCHIVE?'archive_binding_missing':['archive_http','archive_schema'].includes(e.message)?e.message:'archive_read_failed'; }
   } else if(cf.length)try{
     const feed=await fetchAutomaticXg(season,cache);
     matched=applyAutomaticXg(feed.csv,cf);xgAt=feed.at;xgStatus=matched?'ok':'no_matches';
