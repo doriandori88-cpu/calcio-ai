@@ -506,10 +506,103 @@ function archivedForecast(snapshot,league,retryAfterSeconds=65){
   if(!matches.length)return null;
   return {...snapshot,coverage:undefined,matches,meta:{...snapshot.meta,staleSource:true,refreshing:true,retryAfterSeconds:Math.max(65,Number(retryAfterSeconds)||0)}};
 }
+const STRIKER_DAY = 86400000;
+function strikerSeason() {
+  const today = new Date();
+  return today.getUTCFullYear() - (today.getUTCMonth() < 6 ? 1 : 0);
+}
+
+async function refreshStriker(storage, key, season) {
+  const name = 'striker:' + season;
+  const state = await storage.get(name) || {games: [], rows: {}, checked: {}, next: 0};
+  const now = Date.now();
+  if (state.next > now) return state;
+  state.next = now + 3600000;
+  await storage.put(name, state);
+  async function call(tool, args, cost) {
+    // Reserve credits before sending a request, including requests that time out.
+    const ledger = (await storage.get('striker:credits') || []).filter(e => e.at > now - 31 * STRIKER_DAY);
+    if (ledger.reduce((n, e) => n + e.cost, 0) + cost > 490) throw Error('budget');
+    ledger.push({at: now, cost});
+    await storage.put('striker:credits', ledger);
+    const r = await fetch('https://mcp.strikerapi.com/v1/' + tool, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000),
+      headers: {'Content-Type': 'application/json', 'x-api-key': key},
+      body: JSON.stringify({...args, league: 'seriea'})
+    });
+    if (!r.ok) throw Error('HTTP_' + r.status);
+    const payload = await r.json();
+    if (!payload.data) throw Error('response');
+    return payload.data;
+  }
+  try {
+    if (!state.listAt || now - state.listAt >= STRIKER_DAY) {
+      const data = await call('list_games', {season, status: 'final', limit: 80}, 2);
+      if (!Array.isArray(data.games)) throw Error('schema');
+      state.games = data.games.filter(g => Number(g.season) === season && g.status === 'final' &&
+        Date.parse(g.starts_at) < now && /^\d+$/.test(g.game_id)).map(g => String(g.game_id));
+      state.listAt = now;
+    }
+    const pending = state.games.filter(id => !state.rows[id] && !(state.checked[id] > now));
+    for (const id of pending.slice(0, 4)) {
+      const data = await call('get_game', {game_id: id}, 5);
+      const g = data.game;
+      const stats = data.team_stats || [];
+      const pair = ['home', 'away'].map(side => stats.find(s => s.home === (side === 'home') &&
+        String(s.team_id) === String(g?.[side]?.team_id)));
+      if (String(g?.game_id) === id && Number(g.season) === season && g.status === 'final' &&
+          Date.parse(g.starts_at) < now && pair.every(s => Number.isFinite(s?.xg) && s.xg >= 0 && s.xg < 30) &&
+          [g.home, g.away].every(t => typeof t?.name === 'string' && Number.isInteger(t.score))) {
+        state.rows[id] = {date:g.starts_at, home:g.home.name, away:g.away.name, hg:g.home.score,
+          ag:g.away.score, hx:pair[0].xg, ax:pair[1].xg, at:new Date(now).toISOString()};
+      } else state.checked[id] = now + 2 * STRIKER_DAY;
+      await storage.put(name, state);
+    }
+    state.status = 'ok';
+  } catch (e) {
+    state.status = /^(budget|response|schema|HTTP_\d+)$/.test(e.message) ? e.message : 'unavailable';
+    state.next = now + 6 * 3600000;
+  }
+  await storage.put(name, state);
+  return state;
+}
+
+function strikerArchive(env, season) {
+  const stub = env.DATA_ARCHIVE.get(env.DATA_ARCHIVE.idFromName('striker-serie-a'));
+  return stub.fetch('https://archive.internal/internal/striker?season=' + season);
+}
+
+function applyStriker(fixtures, rows) {
+  const aliases = {internazionale:'inter', 'fc internazionale milano':'inter', 'hellas verona':'verona', 'as roma':'roma', 'ac monza':'monza', 'ac milan':'milan'};
+  const norm = n => aliases[fdName(n)] || fdName(n);
+  const day = date => fdRomeDate.format(new Date(date));
+  let count = 0, last = null, newestRead = null;
+  for (const f of fixtures) {
+    const hits = rows.filter(r => day(r.date) === day(f.fixture.date) &&
+      f.names.home.some(n => n && norm(n) === norm(r.home)) && f.names.away.some(n => n && norm(n) === norm(r.away)) &&
+      r.hg === f.goals.home && r.ag === f.goals.away);
+    if (hits.length !== 1) continue;
+    const r = hits[0];
+    f.xg = {home:r.hx, away:r.ax};
+    count++;
+    if (!last || Date.parse(r.date) > Date.parse(last.date)) last = r;
+    if (!newestRead || r.at > newestRead) newestRead = r.at;
+  }
+  return {count, last, newestRead};
+}
+
 export class CalcioArchive {
   constructor(ctx,env){this.ctx=ctx;this.env=env;this.busy=false;}
   async fetch(request){
     const url=new URL(request.url);
+    if(url.pathname==='/internal/striker'){
+      const season=Number(url.searchParams.get('season'));
+      if (!this.env.STRIKER_API_KEY || !Number.isInteger(season)) return json({status:'configuration',rows:[]});
+      if (!this.strikerJob) this.strikerJob = refreshStriker(this.ctx.storage,this.env.STRIKER_API_KEY,season)
+        .finally(()=>{this.strikerJob=null;});
+      const state=await this.strikerJob;
+      return json({status:state.status,rows:Object.values(state.rows)});
+    }
     if(request.method==='POST'&&url.pathname==='/internal/seed'){
       const rows=await request.json();if(!Array.isArray(rows)||rows.length>12)return new Response('Invalid seed',{status:400});
       for(const {path,entry} of rows){
@@ -679,7 +772,15 @@ async function fdSerieA(env,ids=null){
   const meta={generatedAt:iso(),sourceUpdatedAt:source.at,provider:'football-data.org',leagueId:135,leagueName:'Serie A',season,version:'1.7.0-fd',dataRevision:'fd-serie-a-1',cacheHits:hit?1:0,upstreamCalls:hit?0:1};
   if(ids)return json({ok:true,meta,results:all.filter(f=>ids.includes(String(f.fixture.id))).map(f=>({id:f.fixture.id,date:f.fixture.date,status:f.fixture.status.short,score:regulationScore(f)}))});
   const cf=completed(all);let xgAt=null,matched=0,xgStatus=null;
-  if(cf.length)try{
+  let xgSource=XG_TABLES_SOURCE, lastXgMatch=null;
+  if(cf.length && env.STRIKER_API_KEY){
+    xgSource='StrikerAPI';
+    try {
+      const feed=await (await strikerArchive(env,season)).json();
+      const joined=applyStriker(cf,feed.rows);
+      matched=joined.count; xgAt=joined.newestRead; lastXgMatch=joined.last; xgStatus=feed.status;
+    } catch { xgStatus='unavailable'; }
+  } else if(cf.length)try{
     const feed=await fetchAutomaticXg(season,cache);
     matched=applyAutomaticXg(feed.csv,cf);xgAt=feed.at;xgStatus=matched?'ok':'no_matches';
   }catch(e){
@@ -690,15 +791,18 @@ async function fdSerieA(env,ids=null){
     }
   }
   const data={id:135,name:'Serie A',season,cf,pf:[],curAvg:avg(cf),prevAvg:avg([]),curBase:leagueBase(cf),prevBase:leagueBase([]),elo:buildElo(cf)};
-  return json({ok:true,meta:{...meta,xgChecked:cf.length,xgAvailable:matched,xgSource:XG_TABLES_SOURCE,xgSourceUpdatedAt:xgAt,xgStatus},matches:upcoming(all).map(f=>{
+  return json({ok:true,meta:{...meta,xgChecked:cf.length,xgAvailable:matched,xgSource,xgSourceUpdatedAt:xgAt,xgStatus,lastXgMatch},matches:upcoming(all).map(f=>{
     const p=predictXG(f,data);
-    if(p.analysis.explain)p.analysis.explain=p.analysis.explain.map(t=>t.replace('xG del provider:', 'xG xGTables / Sportmonks:'));
-    p.analysis.note='Calendario e risultati: football-data.org. '+(matched?'xG storici da xGTables / Sportmonks. ':'xG storici non disponibili. ')+'I gol attesi futuri sono stime del modello.';
+    if(p.analysis.explain)p.analysis.explain=p.analysis.explain.map(t=>t.replace('xG del provider:', 'xG '+xgSource+':'));
+    p.analysis.note='Calendario e risultati: football-data.org. '+(matched?'xG storici da '+xgSource+'. ':'xG storici non disponibili. ')+'I gol attesi futuri sono stime del modello.';
     return p;
   })});
 }
 
 export default {
+  async scheduled(event,env){
+    if(env.STRIKER_API_KEY && env.DATA_ARCHIVE) await strikerArchive(env,strikerSeason());
+  },
   async fetch(request,env){
     const url=new URL(request.url);
     if(request.method!=='GET')return new Response('Method Not Allowed',{status:405,headers:{Allow:'GET'}});
