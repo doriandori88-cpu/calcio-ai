@@ -516,7 +516,7 @@ async function refreshStriker(storage, key, season) {
   const name = 'striker:' + season;
   const state = await storage.get(name) || {games: [], rows: {}, checked: {}, next: 0};
   const now = Date.now();
-  if (state.next > now && state.status !== 'unavailable') return state;
+  if (state.next > now && !['unavailable','provider_request_failed'].includes(state.status)) return state;
   state.next = now + 3600000;
   await storage.put(name, state);
   async function call(tool, args, cost) {
@@ -525,11 +525,16 @@ async function refreshStriker(storage, key, season) {
     if (ledger.reduce((n, e) => n + e.cost, 0) + cost > 490) throw Error('budget');
     ledger.push({at: now, cost});
     await storage.put('striker:credits', ledger);
-    const r = await fetch('https://mcp.strikerapi.com/v1/' + tool, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
-      headers: {'Content-Type': 'application/json', 'x-api-key': key.trim()},
+    const token=key.trim();
+    if (!/^[\x21-\x7e]+$/.test(token)) throw Error('key_format');
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),20000);
+    let r;
+    try { r = await fetch('https://mcp.strikerapi.com/v1/' + tool, {
+      method: 'POST', redirect: 'error', signal: controller.signal,
+      headers: {'Content-Type': 'application/json', 'x-api-key': token},
       body: JSON.stringify({...args, league: 'seriea'})
-    });
+    }); } finally {clearTimeout(timeout);}
     if (!r.ok) throw Error('HTTP_' + r.status);
     const payload = await r.json();
     if (!payload.data) throw Error('response');
@@ -560,9 +565,10 @@ async function refreshStriker(storage, key, season) {
     }
     state.status = 'ok';
   } catch (e) {
-    state.status = /^(budget|response|schema|HTTP_\d+)$/.test(e.message) ? e.message :
+    state.status = /^(budget|response|schema|key_format|HTTP_\d+)$/.test(e.message) ? e.message :
       ['AbortError','TimeoutError'].includes(e.name) ? 'provider_timeout' :
-      e.name === 'SyntaxError' ? 'provider_response_format' : 'provider_request_failed';
+      e.name === 'SyntaxError' ? 'provider_response_format' :
+      /redirect/i.test(e.message) ? 'provider_redirect' : /header|ByteString/i.test(e.message) ? 'key_format' : 'provider_network_or_runtime';
     state.next = now + 6 * 3600000;
   }
   await storage.put(name, state);
