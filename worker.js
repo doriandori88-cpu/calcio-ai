@@ -516,6 +516,15 @@ async function refreshStriker(storage, key, season) {
   const name = 'striker:' + season;
   const state = await storage.get(name) || {games: [], rows: {}, checked: {}, next: 0};
   const now = Date.now();
+  // Freeze this one-time import to the already discovered December fixtures.
+  if (!state.backfillDecember && season === 2026 && now < Date.UTC(2026, 11, 13) &&
+      state.status === 'ok' && state.games.length) {
+    state.backfillDecember = {ids:[...new Set(state.games)].filter(id => !state.rows[id]).slice(0,60), calls:0, next:0};
+    await storage.put(name,state);
+  }
+  const batch = state.backfillDecember;
+  const queued = batch?.ids.filter(id => !state.rows[id] && !(state.checked[id] > now)) || [];
+  const accelerate = state.status === 'ok' && queued.length && batch.calls < 60 && now >= batch.next;
   // Retry the pre-fix failure once; persist the marker before any provider call.
   const retryAfterFix = state.status === 'provider_redirect' && !state.redirectFixAttempted;
   async function call(tool, args, cost) {
@@ -556,7 +565,7 @@ async function refreshStriker(storage, key, season) {
     } catch { /* The individual match archive can still supply predictions. */ }
     await storage.put(name, state);
   }
-  if (state.next > now && !retryAfterFix && !['unavailable','provider_request_failed'].includes(state.status)) return state;
+  if (state.next > now && !accelerate && !retryAfterFix && !['unavailable','provider_request_failed'].includes(state.status)) return state;
   if (retryAfterFix) state.redirectFixAttempted = true;
   state.next = now + 3600000;
   await storage.put(name, state);
@@ -569,7 +578,13 @@ async function refreshStriker(storage, key, season) {
       state.listAt = now;
     }
     const pending = state.games.filter(id => !state.rows[id] && !(state.checked[id] > now));
-    for (const id of pending.slice(0, 4)) {
+    const selected = accelerate ? queued.slice(0,Math.min(4,60-batch.calls)) : pending.slice(0,4);
+    if (accelerate) batch.next = now + 31000;
+    for (const id of selected) {
+      if (accelerate) {
+        batch.calls++;
+        await storage.put(name,state);
+      }
       const data = await call('get_game', {game_id: id}, 5);
       const g = data.game;
       const stats = data.team_stats || [];
@@ -632,7 +647,7 @@ export class CalcioArchive {
       if (!this.strikerJob) this.strikerJob = refreshStriker(this.ctx.storage,this.env.STRIKER_API_KEY,season)
         .finally(()=>{this.strikerJob=null;});
       const state=await this.strikerJob;
-      return json({status:state.status,rows:Object.values(state.rows),profiles:state.profiles||[],profileAt:state.profileAt});
+      return json({status:state.status,backfillCalls:state.backfillDecember?.calls,rows:Object.values(state.rows),profiles:state.profiles||[],profileAt:state.profileAt});
     }
     if(request.method==='POST'&&url.pathname==='/internal/seed'){
       const rows=await request.json();if(!Array.isArray(rows)||rows.length>12)return new Response('Invalid seed',{status:400});
@@ -803,7 +818,7 @@ async function fdSerieA(env,ids=null){
   const meta={generatedAt:iso(),sourceUpdatedAt:source.at,provider:'football-data.org',leagueId:135,leagueName:'Serie A',season,version:'1.7.0-fd',dataRevision:'fd-serie-a-1',cacheHits:hit?1:0,upstreamCalls:hit?0:1};
   if(ids)return json({ok:true,meta,results:all.filter(f=>ids.includes(String(f.fixture.id))).map(f=>({id:f.fixture.id,date:f.fixture.date,status:f.fixture.status.short,score:regulationScore(f)}))});
   const cf=completed(all);let xgAt=null,matched=0,xgStatus=null;
-  let xgSource=XG_TABLES_SOURCE, lastXgMatch=null, profiles=[], profileAt=null;
+  let xgSource=XG_TABLES_SOURCE, lastXgMatch=null, backfillCalls=null, profiles=[], profileAt=null;
   if(cf.length && env.STRIKER_API_KEY){
     xgSource='StrikerAPI';
     try {
@@ -812,6 +827,7 @@ async function fdSerieA(env,ids=null){
       const feed=await response.json();
       if (!Array.isArray(feed.rows)) throw Error('archive_schema');
       if (feed.profileAt && Date.now()-feed.profileAt < 7*STRIKER_DAY) { profiles=feed.profiles||[]; profileAt=feed.profileAt; }
+      backfillCalls=feed.backfillCalls??null;
       const joined=applyStriker(cf,feed.rows);
       matched=joined.count; xgAt=joined.newestRead; lastXgMatch=joined.last; xgStatus=feed.status;
     } catch(e) { xgStatus=!env.DATA_ARCHIVE?'archive_binding_missing':['archive_http','archive_schema'].includes(e.message)?e.message:'archive_read_failed'; }
@@ -826,7 +842,7 @@ async function fdSerieA(env,ids=null){
     }
   }
   const data={id:135,name:'Serie A',season,cf,pf:[],curAvg:avg(cf),prevAvg:avg([]),curBase:leagueBase(cf),prevBase:leagueBase([]),elo:buildElo(cf)};
-  return json({ok:true,meta:{...meta,xgChecked:cf.length,xgAvailable:matched,xgSource,xgSourceUpdatedAt:xgAt,xgStatus,lastXgMatch},matches:upcoming(all).map(f=>{
+  return json({ok:true,meta:{...meta,xgChecked:cf.length,xgAvailable:matched,xgSource,xgSourceUpdatedAt:xgAt,xgStatus,lastXgMatch,backfillCalls},matches:upcoming(all).map(f=>{
     const p=predictXG(f,data);
     if (profiles.length) {
       const find = names => {const hits=profiles.filter(t=>names.some(n=>n && strikerName(n)===strikerName(t.name)));return hits.length===1?hits[0]:null;};
