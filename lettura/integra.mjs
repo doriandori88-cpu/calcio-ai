@@ -38,7 +38,7 @@ export function profiles(g,rows,now){
       return {n:valid.length,gf:total(0),xg:total(2),shots:total(4),ga:total(1),xga:total(3)};
     });
     return {last:games[0]?.day,count:venue.length,values:means(venue),all:means(venue),clean:means(clean),blocks,
-      cleanCount:clean.length,reds:venue.filter(r=>r.red===true).length,
+      filtered:false,cleanCount:clean.length,reds:venue.filter(r=>r.red===true).length,
       gaps:[5,10].map(size=>{
         if(games.length<size)return null;
         const totals=[0,0,0,0];
