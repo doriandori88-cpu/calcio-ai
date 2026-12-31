@@ -1,3 +1,4 @@
+import {patch} from "./patch-disciplina.mjs";
 import {readFileSync,writeFileSync} from 'node:fs';
 let raw=readFileSync(process.argv[2],'utf8');
 const marker='\nexport default (function(){\n// Estensione del Worker attivo.';
@@ -9,4 +10,4 @@ const plugin=readFileSync(new URL('./integra.mjs',import.meta.url),'utf8').repla
 const browserCode=plugin.slice(plugin.indexOf('function insights('),plugin.indexOf('function enhance('));
 const bundled=plugin.replace(browserCode,'').replace("insights.toString()+'\\n'+extraHTML.toString()",()=>JSON.stringify(browserCode));
 const output=raw+'\nexport default (function(){\n'+bundled+'\nreturn extend(calcioOriginal);\n})();\n';
-writeFileSync(process.argv[3],output,{flag:'wx'});
+writeFileSync(process.argv[3],patch(output,readFileSync(new URL('./disciplina.mjs',import.meta.url),'utf8')),{flag:'wx'});
