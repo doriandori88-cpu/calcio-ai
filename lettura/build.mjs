@@ -1,0 +1,13 @@
+import {patch} from "./patch-disciplina.mjs";
+import {readFileSync,writeFileSync} from 'node:fs';
+let raw=readFileSync(process.argv[2],'utf8');
+const marker='\nexport default (function(){\n// Estensione del Worker attivo.';
+if(raw.includes(marker)&&raw.includes('const calcioOriginal = {'))raw=raw.slice(0,raw.indexOf(marker));
+else if((raw.match(/^export default\s*\{/gm)||[]).length===1&&!raw.includes('calcioOriginal'))raw=raw.replace(/^export default\s*\{/m,'const calcioOriginal = {');
+else throw Error('Verificare il formato del Worker attivo');
+if(!raw.includes('function priceBox(g)')||!raw.includes('priceHistory'))throw Error('Manca la versione con quote automatiche');
+const plugin=readFileSync(new URL('./integra.mjs',import.meta.url),'utf8').replace(/^export /gm,'');
+const browserCode=plugin.slice(plugin.indexOf('function insights('),plugin.indexOf('function enhance('));
+const bundled=plugin.replace(browserCode,'').replace("insights.toString()+'\\n'+extraHTML.toString()",()=>JSON.stringify(browserCode));
+const output=raw+'\nexport default (function(){\n'+bundled+'\nreturn extend(calcioOriginal);\n})();\n';
+writeFileSync(process.argv[3],patch(output,readFileSync(new URL('./disciplina.mjs',import.meta.url),'utf8')),{flag:'wx'});
